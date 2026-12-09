@@ -4,6 +4,9 @@ A Facebook Page messages this service; each text message becomes a
 browser-use agent task (Gemini) and the result is sent back via Messenger.
 After the task finishes, a screenshot of the final page is sent as well.
 
+A live page at GET /live shows the latest screenshot and the current task
+status, refreshing every 5 seconds — this is the agent's live view.
+
 Environment variables:
     GEMINI_API_KEY (or GOOGLE_API_KEY)  - Gemini key, required
     GEMINI_MODEL                         - default: gemini-2.5-flash
@@ -24,14 +27,16 @@ Webhook callback URL for the Meta app:
 import asyncio
 import hashlib
 import hmac
+import html
 import json
 import os
 import secrets
 import threading
+from datetime import datetime
 
 import requests
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
 
 from browser_use import Agent, Browser
 from browser_use.llm import ChatGoogle
@@ -47,6 +52,12 @@ MAX_REPLY_CHARS = 1900
 
 app = FastAPI(title="browser-use Messenger bridge")
 _run_lock = threading.Lock()
+# Latest live-view state, updated by the background task thread.
+_live_state = {"status": "idle", "task": "", "screenshot": None, "updated": ""}
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
 
 
 def _verify_signature(raw_body: bytes, signature: str | None) -> bool:
@@ -108,6 +119,7 @@ def _run_agent_task(psid: str, text: str):
             _send_message(psid, "❌ مفتاح Gemini غير مضبوط. أضف GEMINI_API_KEY في إعدادات الاستضافة.")
             return
         _send_message(psid, "🔍 شغال على طلبك في المتصفح، دقيقة...")
+        _live_state.update({"status": "running", "task": text, "updated": _now()})
         # keep_alive=True: the browser must stay alive after run_sync so a
         # screenshot can be taken; it is closed in the finally block below.
         browser = Browser("chromium", keep_alive=True)
@@ -126,8 +138,12 @@ def _run_agent_task(psid: str, text: str):
         except Exception:
             jpeg = None
         if jpeg:
+            _live_state.update({"screenshot": jpeg, "updated": _now()})
             _send_image(psid, jpeg)
+        _live_state["status"] = "done"
+        _live_state["updated"] = _now()
     except Exception as exc:
+        _live_state.update({"status": "error", "updated": _now()})
         _send_message(psid, f"عذراً، فشلت المهمة: {exc}")
     finally:
         if browser is not None:
@@ -141,6 +157,54 @@ def _run_agent_task(psid: str, text: str):
 @app.get("/health")
 def health():
     return {"status": "ok", "agent": "browser-use-messenger", "model": GEMINI_MODEL}
+
+
+@app.get("/live")
+def live_page():
+    """Live-view page: latest screenshot, auto-refreshed every 5 seconds."""
+    status_ar = {
+        "idle": "ما في مهمة شغالة",
+        "running": "شغال على مهمة…",
+        "done": "انتهت المهمة",
+        "error": "فشلت المهمة",
+    }.get(_live_state["status"], _live_state["status"])
+    task = html.escape(_live_state["task"] or "—")
+    updated = html.escape(_live_state["updated"] or "—")
+    page = (
+        "<!DOCTYPE html>\n"
+        '<html lang="ar" dir="rtl">\n'
+        "<head><meta charset=\"utf-8\"><title>بث مباشر — متصفح الوكيل</title>\n"
+        "<style>body{font-family:sans-serif;background:#111;color:#eee;text-align:center;margin:0;padding:16px}"
+        "img{max-width:100%;border:2px solid #444;border-radius:8px}"
+        "p{color:#ccc}</style>\n"
+        "<script>setInterval(function(){document.getElementById('shot').src="
+        "'/live/screenshot.jpg?t='+Date.now();},5000);</script>\n"
+        "</head>\n"
+        "<body><h2>📺 بث مباشر — متصفح الوكيل</h2>\n"
+        f"<p>الحالة: {status_ar} — المهمة: {task} — آخر تحديث: {updated}</p>\n"
+        "<img id=\"shot\" src=\"/live/screenshot.jpg\" alt=\"لقطة شاشة المتصفح\">\n"
+        "<p>الصفحة بتتحدث كل ٥ ثواني.</p>\n"
+        "</body></html>\n"
+    )
+    return Response(content=page, media_type="text/html; charset=utf-8")
+
+
+@app.get("/live/screenshot.jpg")
+def live_screenshot():
+    jpeg = _live_state.get("screenshot")
+    if not jpeg:
+        raise HTTPException(404, "لا توجد لقطة بعد.")
+    return Response(content=jpeg, media_type="image/jpeg")
+
+
+@app.get("/live/status")
+def live_status():
+    return {
+        "status": _live_state["status"],
+        "task": _live_state["task"],
+        "updated": _live_state["updated"],
+        "has_screenshot": bool(_live_state.get("screenshot")),
+    }
 
 
 @app.get("/webhook/messenger")
