@@ -2,6 +2,7 @@
 
 A Facebook Page messages this service; each text message becomes a
 browser-use agent task (Gemini) and the result is sent back via Messenger.
+After the task finishes, a screenshot of the final page is sent as well.
 
 Environment variables:
     GEMINI_API_KEY (or GOOGLE_API_KEY)  - Gemini key, required
@@ -20,6 +21,7 @@ Webhook callback URL for the Meta app:
     <PUBLIC_URL>/webhook/messenger
 """
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -74,29 +76,65 @@ def _send_message(psid: str, text: str) -> bool:
         return False
 
 
+def _send_image(psid: str, jpeg: bytes) -> bool:
+    """Send a JPEG screenshot to a Messenger user via the Send API file upload."""
+    if not MESSENGER_PAGE_ACCESS_TOKEN:
+        return False
+    try:
+        resp = requests.post(
+            GRAPH_BASE + "/me/messages",
+            params={"access_token": MESSENGER_PAGE_ACCESS_TOKEN},
+            data={
+                "recipient": json.dumps({"id": psid}),
+                "message": json.dumps({"attachment": {"type": "image", "payload": {}}}),
+            },
+            files={"filedata": ("screenshot.jpg", jpeg, "image/jpeg")},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        return True
+    except Exception:
+        return False
+
+
 def _run_agent_task(psid: str, text: str):
-    """Run one browser-use task and send the result back. Runs in background."""
+    """Run one browser-use task, send the result text, then a screenshot. Runs in background."""
     if not _run_lock.acquire(blocking=False):
         _send_message(psid, "⏳ في مهمة شغالة هسه، استنى تخلص وابعت طلبك تاني.")
         return
+    browser = None
     try:
         if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
             _send_message(psid, "❌ مفتاح Gemini غير مضبوط. أضف GEMINI_API_KEY في إعدادات الاستضافة.")
             return
         _send_message(psid, "🔍 شغال على طلبك في المتصفح، دقيقة...")
+        # keep_alive=True: the browser must stay alive after run_sync so a
+        # screenshot can be taken; it is closed in the finally block below.
+        browser = Browser("chromium", keep_alive=True)
         agent = Agent(
             task=text,
             llm=ChatGoogle(GEMINI_MODEL),
-            browser=Browser("chromium"),
+            browser=browser,
         )
         result = agent.run_sync(max_steps=AGENT_MAX_STEPS, timeout=AGENT_TIMEOUT)
         answer = (result.final_result() or "").strip() or "انتهت المهمة بدون نتيجة نصية."
         if len(answer) > MAX_REPLY_CHARS:
             answer = answer[: MAX_REPLY_CHARS - 1] + "…"
         _send_message(psid, answer)
+        try:
+            jpeg = browser._screenshot(10.0)
+        except Exception:
+            jpeg = None
+        if jpeg:
+            _send_image(psid, jpeg)
     except Exception as exc:
         _send_message(psid, f"عذراً، فشلت المهمة: {exc}")
     finally:
+        if browser is not None:
+            try:
+                asyncio.run(browser.close())
+            except Exception:
+                pass
         _run_lock.release()
 
 
