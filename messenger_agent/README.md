@@ -14,6 +14,8 @@ Messenger user → Facebook Page → webhook POST /webhook/messenger
 One task runs at a time; a second message while one is running gets a
 "busy" reply. Only text messages are answered (max 1900 chars per reply).
 After the task finishes, a screenshot of the final page is sent as an image.
+A live page at GET /live shows the latest screenshot and task status,
+refreshing every 5 seconds.
 
 ## Environment variables
 
